@@ -4,6 +4,7 @@
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <glm/gtc/matrix_transform.hpp>
 
 Enemy::Enemy(EnemyType type, const glm::vec3& startPos)
@@ -13,7 +14,8 @@ Enemy::Enemy(EnemyType type, const glm::vec3& startPos)
       maxHealth_(1.0f),
       currentCooldown_(0.0f),
       yaw_(0.0f),
-      animPhase_(0.0f) {
+      animPhase_(0.0f),
+      spawnPos_(startPos) {
     initStats();
     health_ = maxHealth_;
 }
@@ -44,65 +46,143 @@ void Enemy::initStats() {
     }
 }
 
-void Enemy::update(const glm::vec3& playerPos, float deltaTime, float& playerHealth, const Scene& scene) {
+void Enemy::update(const glm::vec3& playerPos,
+                   float deltaTime,
+                   float& playerHealth,
+                   const Scene& scene,
+                   const std::vector<Enemy>& allEnemies) {
     if (!isAlive()) return;
 
     if (currentCooldown_ > 0.0f) {
         currentCooldown_ -= deltaTime;
     }
 
+    const float collisionRadius = 0.32f;
+    const float turnSpeed = (type_ == EnemyType::Tank) ? 8.0f : 14.0f;
+    const float stopDistance = std::max(attackRange_, (type_ == EnemyType::Tank) ? 1.8f : 1.4f);
+
+    // Zasięg wykrycia gracza zależny od klasy
+    const float detectRange = (type_ == EnemyType::Runner) ? 11.0f
+                            : (type_ == EnemyType::Grunt)  ? 9.0f
+                                                           : 7.5f;
+
     glm::vec3 toPlayer = playerPos - position_;
     toPlayer.y = 0.0f;
-    const float dist = glm::length(toPlayer);
+    const float distToPlayer = glm::length(toPlayer);
 
-    if (dist > attackRange_) {
-        if (dist > 0.1f) {
-            const glm::vec3 desired = glm::normalize(toPlayer);
-            const float step = speed_ * deltaTime;
-            // Direct pursuit is preferred, but when it is blocked probe local
-            // steering directions.  Scene::move performs the authoritative
-            // collision resolution, so navigation intent never bypasses it.
-            const std::array<float, 5> offsets{0.f, 0.85f, -0.85f, 1.57f, -1.57f};
-            glm::vec3 bestPosition = position_;
-            glm::vec3 bestDirection(0.f);
-            float bestScore = -1.0e30f;
-            for (const float angle : offsets) {
-                const float c = std::cos(angle);
-                const float s = std::sin(angle);
-                const glm::vec3 direction(desired.x * c - desired.z * s, 0.f,
-                                          desired.x * s + desired.z * c);
-                const glm::vec3 candidate = scene.move(position_, direction * step, 0.4f);
-                const glm::vec3 displacement = candidate - position_;
-                if (glm::dot(displacement, displacement) < 1.0e-6f) continue;
-                // Favor actual progress toward the player; retaining a small
-                // direct-path bias prevents left/right oscillation in corridors.
-                const float progress = glm::dot(displacement, desired);
-                const float score = progress - std::abs(angle) * 0.02f;
-                if (score > bestScore) {
-                    bestScore = score;
-                    bestPosition = candidate;
-                    bestDirection = glm::normalize(displacement);
-                }
-            }
-            if (bestScore > 0.0f) {
-                const float movedDistance = glm::length(bestPosition - position_);
-                position_ = bestPosition;
-                yaw_ = std::atan2(bestDirection.x, bestDirection.z);
-                animPhase_ += movedDistance * 3.2f;
-            } else {
-                // A blocked enemy keeps its last stable facing direction rather
-                // than visibly rotating into a wall every frame.
-                animPhase_ = 0.0f;
+    // Sprawdzamy, czy wróg ma czystą linię wzroku (brak ścian między wrogiem a graczem)
+    auto hasLineOfSight = [&]() -> bool {
+        if (distToPlayer > detectRange) return false;
+        const int steps = static_cast<int>(distToPlayer / 0.45f);
+        if (steps <= 1) return true;
+        const glm::vec3 dir = toPlayer / distToPlayer;
+        for (int i = 1; i < steps; ++i) {
+            if (scene.blocked(position_ + dir * (i * 0.45f), 0.15f, 1.8f)) {
+                return false;
             }
         }
-    } else {
-        // Return limbs to neutral idle pose when in melee range
-        animPhase_ = 0.0f;
+        return true;
+    };
 
+    // Przejście z patrolu w pościg (gdy zobaczy gracza lub usłyszy go z bliska < 3.5m)
+    if (!alerted_) {
+        if (hasLineOfSight() || distToPlayer < 3.5f) {
+            alerted_ = true;
+        }
+    } else if (distToPlayer > detectRange * 1.6f) {
+        // Wraca do patrolu, jeśli gracz ucieknie bardzo daleko
+        alerted_ = false;
+    }
+
+    // Wybór celu: albo gracz (pościg), albo punkt patrolowy wokół spawnPos_
+    glm::vec3 targetPos = playerPos;
+    float moveSpeed = speed_;
+    float activeStopDist = stopDistance;
+
+    if (!alerted_) {
+        patrolTimer_ += deltaTime * 0.8f;
+        // Patroluje w promieniu 2.5m od punktu startowego (ruch tam i z powrotem po osi X/Z)
+        const float offset = std::sin(patrolTimer_) * 2.5f;
+        const glm::vec3 patrolAxis = (type_ == EnemyType::Tank)
+            ? glm::vec3(1.0f, 0.0f, 0.0f)
+            : glm::vec3(0.0f, 0.0f, 1.0f);
+        targetPos = spawnPos_ + patrolAxis * offset;
+        moveSpeed = speed_ * 0.45f; // Wolniejszy krok patrolowy
+        activeStopDist = 0.25f;
+    }
+
+    glm::vec3 toTarget = targetPos - position_;
+    toTarget.y = 0.0f;
+    const float dist = glm::length(toTarget);
+
+    // 1. Płynny obrót w stronę aktualnego celu (gracza lub punktu patrolu)
+    if (dist > 0.05f) {
+        const float targetYaw = std::atan2(-toTarget.x, -toTarget.z);
+        const float twoPi = 6.2831853f;
+        float diff = targetYaw - yaw_;
+        while (diff > 3.14159265f) diff -= twoPi;
+        while (diff < -3.14159265f) diff += twoPi;
+        yaw_ += diff * std::min(1.0f, deltaTime * turnSpeed);
+    }
+
+    // 2. Jeśli jest w pościgu i dotarł do gracza -> atakuje
+    if (alerted_ && distToPlayer <= stopDistance) {
+        animPhase_ = 0.0f;
         if (currentCooldown_ <= 0.0f) {
-            playerHealth -= attackDamage_;
+            playerHealth = std::max(0.0f, playerHealth - attackDamage_);
             currentCooldown_ = attackCooldown_;
         }
+        return;
+    }
+
+    if (dist <= activeStopDist) {
+        animPhase_ = 0.0f;
+        return;
+    }
+
+    // 3. Identyczny, płynny ruch jak w Runnerze (najpierw 0 rad, potem lekkie omijanie przeszkód)
+    glm::vec3 desired = toTarget / dist;
+
+    for (const Enemy& other : allEnemies) {
+        if (&other == this || !other.isAlive()) continue;
+        glm::vec3 away = position_ - other.position_;
+        away.y = 0.0f;
+        const float d = glm::length(away);
+        if (d > 0.001f && d < 0.75f) {
+            desired = glm::normalize(desired + (away / d) * 0.4f);
+        }
+    }
+
+    const float step = std::min(moveSpeed * deltaTime, dist - activeStopDist);
+    if (step <= 0.0001f) {
+        animPhase_ = 0.0f;
+        return;
+    }
+
+    const std::array<float, 7> angles{0.0f, 0.35f, -0.35f, 0.75f, -0.75f, 1.25f, -1.25f};
+
+    for (const float a : angles) {
+        const float c = std::cos(a);
+        const float s = std::sin(a);
+        const glm::vec3 dir(desired.x * c - desired.z * s, 0.0f,
+                            desired.x * s + desired.z * c);
+
+        if (!scene.blocked(position_ + dir * step, collisionRadius, 1.8f)) {
+            position_ += dir * step;
+            const float animSpeed = (type_ == EnemyType::Tank) ? 2.2f : 3.2f;
+            animPhase_ += step * animSpeed;
+            return;
+        }
+    }
+
+    const glm::vec3 fallback = scene.move(position_, desired * step, collisionRadius, 1.8f);
+    const float moved = glm::length(fallback - position_);
+    if (moved > 0.0001f) {
+        position_ = fallback;
+        const float animSpeed = (type_ == EnemyType::Tank) ? 2.2f : 3.2f;
+        animPhase_ += moved * animSpeed;
+    } else {
+        animPhase_ = 0.0f;
     }
 }
 

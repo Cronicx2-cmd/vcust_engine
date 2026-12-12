@@ -1,5 +1,6 @@
 #pragma once
 #include <glm/glm.hpp>
+#include <vector>
 #include "Scene.hpp" // Wymagane dla scene.move()
 
 // Forward declarations, żeby nie robić cyrkularnych include'ów
@@ -17,7 +18,11 @@ public:
     Enemy(EnemyType type, const glm::vec3& startPos);
 
     // Dodano scene, żeby wróg nie przenikał przez ściany
-    void update(const glm::vec3& playerPos, float deltaTime, float& playerHealth, const Scene& scene);
+    void update(const glm::vec3& playerPos,
+            float deltaTime,
+            float& playerHealth,
+            const Scene& scene,
+            const std::vector<Enemy>& allEnemies);
     
     void draw(OpenGLEngine& engine, const Camera& camera) const;
 
@@ -37,6 +42,9 @@ private:
     float currentCooldown_;
     float yaw_ = 0.0f;
     float animPhase_ = 0.0f;
+    glm::vec3 spawnPos_{0.0f};
+    float patrolTimer_ = 0.0f;
+    bool alerted_ = false;
 
     void initStats();
 };

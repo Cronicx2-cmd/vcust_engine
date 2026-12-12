@@ -64,7 +64,12 @@ public:
     rp3d::decimal notifyRaycastHit(const rp3d::RaycastInfo& info) override {
         if (info.hitFraction < closestFraction) {
             closestFraction = info.hitFraction;
-            hitInfo = info;
+            hitInfo.worldPoint = info.worldPoint;
+            hitInfo.worldNormal = info.worldNormal;
+            hitInfo.hitFraction = info.hitFraction;
+            hitInfo.triangleIndex = info.triangleIndex;
+            hitInfo.body = info.body;
+            hitInfo.collider = info.collider;
             hasHit = true;
         }
         return closestFraction;
@@ -135,7 +140,8 @@ public:
         rp3d::RigidBody* body = world->createRigidBody(
             rp3d::Transform(toRp3d(center), rp3d::Quaternion::identity()));
         body->setType(rp3d::BodyType::STATIC);
-        rp3d::BoxShape* shape = common.createBoxShape(toRp3d(size * 0.5f));
+        const glm::vec3 halfSize = glm::max((size * 0.5f) - glm::vec3(0.04f), glm::vec3(0.005f));
+        rp3d::BoxShape* shape = common.createBoxShape(toRp3d(halfSize));
         rp3d::Collider* collider = body->addCollider(shape, rp3d::Transform::identity());
         collider->setCollisionCategoryBits(category);
         collider->setCollideWithMaskBits(PhysicsCategory::Prop | PhysicsCategory::HeldProp | PhysicsCategory::World);
@@ -213,7 +219,9 @@ public:
         prop.body->setIsAllowedToSleep(true);
         prop.body->setUserData(reinterpret_cast<void*>(static_cast<std::uintptr_t>(prop.state.id)));
 
-        prop.shape = common.createBoxShape(toRp3d(glm::max(halfExtents, glm::vec3(0.05f))));
+        const float margin = 0.04f;
+        const glm::vec3 adjustedHalfExtents = glm::max(halfExtents - glm::vec3(margin), glm::vec3(0.01f));
+        prop.shape = common.createBoxShape(toRp3d(adjustedHalfExtents));
         prop.collider = prop.body->addCollider(prop.shape, rp3d::Transform::identity());
         prop.collider->getMaterial().setBounciness(0.15f);
         prop.collider->getMaterial().setFrictionCoefficient(0.55f);
@@ -244,13 +252,20 @@ void PhysicsScene::rebuild(const Scene& scene, const std::vector<DynamicPropDesc
     for (const ConvexBrush& brush : scene.brushes) impl_->addStaticBox({brush.min, brush.max});
     for (const SceneProp& prop : scene.props)
         if (prop.solid) impl_->addStaticBox(prop.bounds);
+    std::cout << "[FLOOR DEBUG] floors=" << scene.floors.size() << " bounds.min.y=" << scene.bounds.min.y << "\n";
+    for (const auto& f : scene.floors) {
+        std::cout << "  floor minY=" << f.min.y << " maxY=" << f.max.y << "\n";
+    }
 
     // Floors are required once dynamic props exist; previously omitted because
     // the world only served horizontal static queries.
-    for (const Aabb& floor : scene.floors) impl_->addStaticBox(floor);
+    for (const Aabb& floor : scene.floors) {
+        impl_->addStaticBox({{floor.min.x, floor.min.y - 0.1f, floor.min.z},
+        {floor.max.x, floor.min.y,        floor.max.z}});
+    }
     if (scene.floors.empty()) {
-        impl_->addStaticBox({{scene.bounds.min.x, scene.bounds.min.y - 0.05f, scene.bounds.min.z},
-                             {scene.bounds.max.x, scene.bounds.min.y + 0.02f, scene.bounds.max.z}});
+        impl_->addStaticBox({{scene.bounds.min.x, scene.bounds.min.y - 0.1f, scene.bounds.min.z},
+                             {scene.bounds.max.x, scene.bounds.min.y, scene.bounds.max.z}});
     }
 
     const float yMin = scene.bounds.min.y;
