@@ -48,7 +48,12 @@ std::vector<DynamicPropDesc> buildDynamicProps(const Scene& scene,
         desc.localAabbMin = aabbMin;
         desc.localAabbMax = aabbMax;
         if (!engine.ensurePropModel(desc.modelPath)) {
-            std::cerr << "Skipping prop render asset '" << desc.name << "'\n";
+            // Do not create an invisible physics-only prop: it would still block
+            // the player and participate in raycasts despite having no render mesh.
+            std::cerr << "Skipping prop '" << desc.name
+                      << "' because its render model could not be loaded: "
+                      << desc.modelPath << '\n';
+            continue;
         }
         descs.push_back(std::move(desc));
     }
