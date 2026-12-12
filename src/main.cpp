@@ -47,6 +47,13 @@ std::vector<DynamicPropDesc> buildDynamicProps(const Scene& scene,
         }
         desc.localAabbMin = aabbMin;
         desc.localAabbMax = aabbMax;
+
+        // prop_model positions represent the mesh's ground-contact point.
+        // OBJ vertices are kept in their authored local coordinates, so move
+        // the spawn origin by the scaled local bottom offset to ensure the
+        // lowest point of the mesh starts exactly at the requested floor Y.
+        desc.spawnPosition.y -= aabbMin.y * desc.scale;
+
         if (!engine.ensurePropModel(desc.modelPath)) {
             // Do not create an invisible physics-only prop: it would still block
             // the player and participate in raycasts despite having no render mesh.
