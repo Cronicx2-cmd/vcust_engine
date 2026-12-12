@@ -5,6 +5,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/matrix_inverse.hpp>
 #include "Enemy.hpp"
+#include "DeveloperConsole.hpp"
 #include <glm/gtc/type_ptr.hpp>
 #include <algorithm>
 #include <array>
@@ -17,29 +18,6 @@
 #include <random>
 #include <utility>
 #include <vector>
-
-// ── Helpery ──
-static GLuint compileShader(GLenum type, const std::string& source) {
-    const GLuint shader = glCreateShader(type);
-    if (shader == 0) {
-        throw std::runtime_error("OpenGL could not create a shader.");
-    }
-
-    const char* sourcePtr = source.c_str();
-    glShaderSource(shader, 1, &sourcePtr, nullptr);
-    glCompileShader(shader);
-
-    GLint compiled = GL_FALSE;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
-    if (compiled == GL_FALSE) {
-        char log[1024]{};
-        glGetShaderInfoLog(shader, static_cast<GLsizei>(sizeof(log)), nullptr, log);
-        glDeleteShader(shader);
-        throw std::runtime_error(std::string("Shader compile error: ") + log);
-    }
-
-    return shader;
-}
 
 static float floorLuminance(const glm::vec3& color)
 {
@@ -62,7 +40,6 @@ static glm::vec3 sampleImageLinear(
         return glm::vec3(0.45f);
     }
 
-    // Dopasowanie do filtrowania liniowego OpenGL.
     const float fx = u * image.w - 0.5f;
     const float fy = v * image.h - 0.5f;
 
@@ -131,10 +108,7 @@ static float sampleLocalFloorLight(
             const glm::vec3 color =
                 sampleImageLinear(image, u, v);
 
-            float luminance = glm::dot(
-                color,
-                glm::vec3(0.299f, 0.587f, 0.114f)
-            );
+            float luminance = floorLuminance(color);
 
             if (glm::length(color) < 0.05f) {
                 luminance = 0.4f;
@@ -159,49 +133,83 @@ static float sampleLocalFloorLight(
     );
 }
 
-static GLuint makeShader(const char* vertexSource, const char* fragmentSource) {
-    const GLuint vertexShader = compileShader(GL_VERTEX_SHADER, vertexSource);
-    GLuint fragmentShader = 0;
-    GLuint program = 0;
+static GLuint makeShader(std::string_view vertexSource, std::string_view fragmentSource) {
+    struct ShaderGuard {
+        GLuint id = 0;
+        ~ShaderGuard() {
+            if (id != 0) {
+                glDeleteShader(id);
+            }
+        }
+    };
 
-    try {
-        fragmentShader = compileShader(GL_FRAGMENT_SHADER, fragmentSource);
-        program = glCreateProgram();
-        if (program == 0) {
-            throw std::runtime_error("OpenGL could not create a shader program.");
+    auto compile = [](GLenum type, std::string_view source) -> GLuint {
+        const GLuint shader = glCreateShader(type);
+        if (shader == 0) {
+            throw std::runtime_error("OpenGL could not create a shader.");
         }
 
-        glAttachShader(program, vertexShader);
-        glAttachShader(program, fragmentShader);
-        glLinkProgram(program);
+        const char* sourcePtr = source.data();
+        const auto length = static_cast<GLint>(source.size());
+        glShaderSource(shader, 1, &sourcePtr, &length);
+        glCompileShader(shader);
 
-        GLint linked = GL_FALSE;
-        glGetProgramiv(program, GL_LINK_STATUS, &linked);
-        if (linked == GL_FALSE) {
-            char log[1024]{};
-            glGetProgramInfoLog(program, static_cast<GLsizei>(sizeof(log)), nullptr, log);
-            throw std::runtime_error(std::string("Shader link error: ") + log);
+        GLint compiled = GL_FALSE;
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+        if (compiled == GL_FALSE) {
+            GLint logLength = 0;
+            glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &logLength);
+
+            std::string log(static_cast<std::size_t>(std::max(logLength, 1)), '\0');
+            glGetShaderInfoLog(shader, logLength, nullptr, log.data());
+            glDeleteShader(shader);
+
+            const char* stage = (type == GL_VERTEX_SHADER) ? "Vertex"
+                              : (type == GL_FRAGMENT_SHADER) ? "Fragment"
+                              : "Unknown";
+            throw std::runtime_error(std::string(stage) + " shader compile error: " + log);
         }
-    } catch (...) {
-        if (program != 0) {
-            glDeleteProgram(program);
-        }
-        if (fragmentShader != 0) {
-            glDeleteShader(fragmentShader);
-        }
-        glDeleteShader(vertexShader);
-        throw;
+
+        return shader;
+    };
+
+    const ShaderGuard vertexShader{compile(GL_VERTEX_SHADER, vertexSource)};
+    const ShaderGuard fragmentShader{compile(GL_FRAGMENT_SHADER, fragmentSource)};
+
+    const GLuint program = glCreateProgram();
+    if (program == 0) {
+        throw std::runtime_error("OpenGL could not create a shader program.");
     }
 
-    glDeleteShader(vertexShader);
-    glDeleteShader(fragmentShader);
+    glAttachShader(program, vertexShader.id);
+    glAttachShader(program, fragmentShader.id);
+    glLinkProgram(program);
+
+    glDetachShader(program, vertexShader.id);
+    glDetachShader(program, fragmentShader.id);
+
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (linked == GL_FALSE) {
+        GLint logLength = 0;
+        glGetProgramiv(program, GL_INFO_LOG_LENGTH, &logLength);
+
+        std::string log(static_cast<std::size_t>(std::max(logLength, 1)), '\0');
+        glGetProgramInfoLog(program, logLength, nullptr, log.data());
+        glDeleteProgram(program);
+
+        throw std::runtime_error("Shader link error: " + log);
+    }
+
     return program;
 }
 
+
+
 static void makeCubeVAO(GLuint& vao, GLuint& vbo) {
     struct V { glm::vec3 pos, nrm; glm::vec2 uv; };
-    const float h = 0.5f;
-    std::vector<V> verts = {
+    constexpr float h = 0.5f;
+    constexpr std::array<V, 36> verts = {{
         // +X
         {{ h,-h,-h}, { 1,0,0}, {0,0}}, {{ h,-h, h}, { 1,0,0}, {1,0}}, {{ h, h, h}, { 1,0,0}, {1,1}},
         {{ h,-h,-h}, { 1,0,0}, {0,0}}, {{ h, h, h}, { 1,0,0}, {1,1}}, {{ h, h,-h}, { 1,0,0}, {0,1}},
@@ -220,7 +228,8 @@ static void makeCubeVAO(GLuint& vao, GLuint& vbo) {
         // -Z
         {{ h,-h,-h}, {0,0,-1}, {0,0}}, {{-h,-h,-h}, {0,0,-1}, {1,0}}, {{-h, h,-h}, {0,0,-1}, {1,1}},
         {{ h,-h,-h}, {0,0,-1}, {0,0}}, {{-h, h,-h}, {0,0,-1}, {1,1}}, {{ h, h,-h}, {0,0,-1}, {0,1}},
-    };
+    }};
+
     glGenVertexArrays(1, &vao);
     glGenBuffers(1, &vbo);
     glBindVertexArray(vao);
@@ -233,7 +242,10 @@ static void makeCubeVAO(GLuint& vao, GLuint& vbo) {
 }
 
 static void makeQuadVAO(GLuint& vao, GLuint& vbo) {
-    float verts[] = { -1,-1,  1,-1,  1, 1,  -1,-1,  1, 1, -1, 1 };
+    static constexpr float verts[] = {
+        -1.0f, -1.0f,  1.0f, -1.0f,  1.0f,  1.0f,
+        -1.0f, -1.0f,  1.0f,  1.0f, -1.0f,  1.0f
+    };
     glGenVertexArrays(1, &vao);
     glGenBuffers(1, &vbo);
     glBindVertexArray(vao);
@@ -243,8 +255,14 @@ static void makeQuadVAO(GLuint& vao, GLuint& vbo) {
     glBindVertexArray(0);
 }
 
-static GLuint makeTexture(const Image& image) {
-    if (image.w <= 0 || image.h <= 0 || image.rgba.empty()) {
+static GLuint makeTexture(const Image& image, bool pixelated = false) {
+    if (image.w <= 0 || image.h <= 0) {
+        return 0;
+    }
+
+    const auto expectedBytes =
+        static_cast<std::size_t>(image.w) * static_cast<std::size_t>(image.h) * 4;
+    if (image.rgba.size() < expectedBytes) {
         return 0;
     }
 
@@ -255,6 +273,8 @@ static GLuint makeTexture(const Image& image) {
     }
 
     glBindTexture(GL_TEXTURE_2D, texture);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
     glTexImage2D(
         GL_TEXTURE_2D,
         0,
@@ -267,85 +287,164 @@ static GLuint makeTexture(const Image& image) {
         image.rgba.data()
     );
     glGenerateMipmap(GL_TEXTURE_2D);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    const GLint minFilter = pixelated ? GL_NEAREST_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_LINEAR;
+    const GLint magFilter = pixelated ? GL_NEAREST : GL_LINEAR;
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minFilter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, magFilter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+
+#ifdef GL_TEXTURE_MAX_ANISOTPY_EXT
+    if (!pixelated) {
+        GLfloat maxAniso = 1.0f;
+        glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(maxAniso, 8.0f));
+    }
+#endif
+
     glBindTexture(GL_TEXTURE_2D, 0);
     return texture;
 }
+
 
 // ── Shadery ──
 static const char* SKYBOX_VS = R"(
 #version 330 core
 layout(location=0) in vec2 aPos;
-out vec2 vNDC;
-void main() { vNDC = aPos; gl_Position = vec4(aPos, 0.0, 1.0); }
+uniform mat4 uInvViewProj;
+out vec4 vWorldPos;
+void main() {
+    vWorldPos = uInvViewProj * vec4(aPos, 1.0, 1.0);
+    gl_Position = vec4(aPos, 1.0, 1.0);
+}
 )";
 
 static const char* SKYBOX_FS = R"(
 #version 330 core
-in vec2 vNDC;
+in vec4 vWorldPos;
 out vec4 FragColor;
-uniform mat4 uInvViewProj;
 uniform vec3 uCamPos;
 uniform sampler2D uBg;
+
+const float PI = 3.14159265359;
+const float INV_TWO_PI = 0.15915494309;
+const float INV_PI = 0.31830988618;
+
 void main() {
-    vec4 ndc = vec4(vNDC, 0.0, 1.0);
-    vec4 world = uInvViewProj * ndc;
-    vec3 dir = normalize(world.xyz / world.w - uCamPos);
+    vec3 dir = normalize(vWorldPos.xyz / vWorldPos.w - uCamPos);
     float yaw   = atan(dir.x, dir.z);
     float pitch = asin(clamp(dir.y, -1.0, 1.0));
-    vec2 uv = vec2(yaw / (2.0 * 3.14159265) + 0.5, 0.5 - pitch / 3.14159265);
-    FragColor = vec4(texture(uBg, uv).rgb, 1.0);
+    vec2 uv = vec2(yaw * INV_TWO_PI + 0.5, 0.5 - pitch * INV_PI);
+    FragColor = vec4(textureLod(uBg, uv, 0.0).rgb, 1.0);
 }
 )";
+
 
 static const char* SCENE_VS = R"(
 #version 330 core
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNrm;
 layout(location=2) in vec2 aUV;
-layout(location=3) in float aMaterial;
+layout(location=3) in vec3 aVertexColor;
 
 uniform mat4 uVP;
 uniform mat4 uView;
+uniform mat4 uModel;
 uniform vec3 uOffset;
 uniform vec3 uScale;
 uniform vec4 uColor;
 uniform float uUseVertexMaterial;
+uniform float uUseSolidColor;
+uniform float uUseModelMatrix;
+uniform float uModelYaw;
+uniform float uAnimPhase;
 
 out vec3 vColor;
 out vec3 vWorldPos;
 out vec3 vNormal;
 out vec3 vViewNormal;
 out vec2 vUV;
-out float vChecker;
-out float vMaterial;
+flat out float vMaterial;
+
+vec3 rotateY(vec3 v, float angle) {
+    float c = cos(angle);
+    float s = sin(angle);
+    return vec3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
+}
+
+vec3 rotateX(vec3 v, float angle) {
+    float c = cos(angle);
+    float s = sin(angle);
+    return vec3(v.x, c * v.y - s * v.z, s * v.y + c * v.z);
+}
 
 void main() {
-    vec3 world = uOffset + aPos * uScale;
+    vec3 localPos = aPos;
+    vec3 localNrm = aNrm;
+    vec3 world;
+    vec3 worldNrm;
+
+    if (uUseModelMatrix > 0.5) {
+        world = (uModel * vec4(localPos, 1.0)).xyz;
+        worldNrm = mat3(uModel) * localNrm;
+    } else {
+        // Procedural enemy walk animation (uUseSolidColor >= 1.5)
+        if (uUseSolidColor >= 1.5 && abs(uAnimPhase) > 0.0001) {
+            float swing = sin(uAnimPhase);
+            float side = (localPos.x < 0.0) ? 1.0 : -1.0;
+
+            // Head vertical bob on each step
+            if (localPos.y > 1.35) {
+                localPos.y -= abs(swing) * 0.055;
+            }
+            // Arms swing around shoulder pivot (y = 1.25), strictly above hips
+            else if (abs(localPos.x) > 0.36 && localPos.y >= 0.72 && localPos.y <= 1.35) {
+                vec3 pivot = vec3(0.0, 1.25, 0.0);
+                float armAngle = -side * swing * 0.45;
+                localPos = pivot + rotateX(localPos - pivot, armAngle);
+                localNrm = rotateX(localNrm, armAngle);
+            }
+            // Legs swing around hip pivot (y = 0.65)
+            else if (localPos.y < 0.65) {
+                vec3 pivot = vec3(0.0, 0.65, 0.0);
+                float legAngle = side * swing * 0.55;
+                localPos = pivot + rotateX(localPos - pivot, legAngle);
+                localNrm = rotateX(localNrm, legAngle);
+            }
+        }
+
+        // Apply facing yaw rotation for models
+        if (uUseSolidColor >= 1.5) {
+            localPos = rotateY(localPos, uModelYaw);
+            localNrm = rotateY(localNrm, uModelYaw);
+        }
+
+        world = uOffset + localPos * uScale;
+        worldNrm = localNrm / max(abs(uScale), vec3(0.0001));
+    }
+
     vWorldPos = world;
-    vNormal = aNrm;
-    vec3 scaledNormal = aNrm / max(abs(uScale), vec3(0.0001));
-    vViewNormal = normalize(mat3(uView) * normalize(scaledNormal));
-    vMaterial = uUseVertexMaterial > 0.5 ? aMaterial : (uColor.a > 0.5 ? 1.0 : 0.0);
-    vChecker = vMaterial;
-    vColor = uColor.rgb;
+    vNormal = normalize(worldNrm);
+    vViewNormal = normalize(mat3(uView) * vNormal);
+
+    vMaterial = uUseVertexMaterial > 0.5 ? aVertexColor.x : (uColor.a > 0.5 ? 1.0 : 0.0);
+    vColor = (uUseSolidColor > 1.5) ? aVertexColor : uColor.rgb;
     
     if (uUseVertexMaterial > 0.5) {
         vUV = aUV;
     } else if (abs(vNormal.y) > 0.5) {
         vUV = world.xz * 0.25;
+    } else if (abs(vNormal.x) > 0.5) {
+        vUV = world.zy * 0.25;
     } else {
-        if (abs(vNormal.x) > 0.5) vUV = world.zy * 0.25;
-        else vUV = world.xy * 0.25;
+        vUV = world.xy * 0.25;
     }
     
     gl_Position = uVP * vec4(world, 1.0);
 }
-)";
-
+)"; 
 
 static const char* SCENE_FS = R"(
 #version 330 core
@@ -355,8 +454,7 @@ in vec3 vWorldPos;
 in vec3 vNormal;
 in vec3 vViewNormal;
 in vec2 vUV;
-in float vChecker;
-in float vMaterial;
+flat in float vMaterial;
 
 layout(location = 0) out vec4 FragColor;
 layout(location = 1) out vec4 NormalColor;
@@ -366,104 +464,57 @@ uniform sampler2D uWallTex;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
 uniform float uUseSolidColor;
-uniform float uUseMtlMaterial;
-uniform vec3 uMaterialAmbient;
-uniform vec3 uMaterialSpecular;
-uniform float uMaterialShininess;
-uniform float uMaterialOpacity;
-uniform vec3 uCameraPos;
 
 void main() {
-    // MTL: Ka, Kd, Ks, Ns and d/Tr are applied per material batch.
-    if (uUseMtlMaterial > 0.5) {
-        vec3 N = normalize(vNormal);
-        vec3 L = normalize(uSunDir);
-        vec3 V = normalize(uCameraPos - vWorldPos);
-        vec3 H = normalize(L + V);
+    vec3 viewN = normalize(vViewNormal);
 
-        float diffuse = max(dot(N, L), 0.0);
-        float specular = pow(
-            max(dot(N, H), 0.0),
-            max(uMaterialShininess, 1.0)
-        );
-
-        vec3 ambientTerm = vColor * max(uMaterialAmbient, vec3(0.035)) * 1.8;
-        vec3 diffuseTerm = vColor * uSunColor * diffuse * 0.48;
-        vec3 specularTerm = uMaterialSpecular * specular * 0.22;
-        vec3 litColor = ambientTerm + diffuseTerm + specularTerm;
-        litColor = litColor / (litColor + vec3(0.75));
-        litColor = pow(max(litColor, vec3(0.0)), vec3(1.0 / 2.2));
-
-        FragColor = vec4(litColor, clamp(uMaterialOpacity, 0.0, 1.0));
-        NormalColor = vec4(normalize(vViewNormal), 1.0);
-        return;
-    }
-
-    // Wrogowie używają koloru przekazanego przez uColor, a nie tekstury ściany.
-    if (uUseSolidColor > 0.5) {
+    // Mode 1.0: Unlit flat solid color
+    if (uUseSolidColor > 0.5 && uUseSolidColor < 1.5) {
         FragColor = vec4(vColor, 1.0);
-        NormalColor = vec4(normalize(vViewNormal), 1.0);
+        NormalColor = vec4(viewN, 1.0);
         return;
     }
 
-    bool isFloor = vMaterial > 0.5 && vMaterial < 1.5;
+    bool isModelColor = (uUseSolidColor >= 1.5);
+    bool isFloor = (!isModelColor && vMaterial > 0.5 && vMaterial < 1.5);
 
-    vec3 baseColor = isFloor
-        ? texture(uFloorTex, vUV).rgb
-        : texture(uWallTex, vUV).rgb;
-
-    // Material tinting
-    if (vMaterial > 1.5 && vMaterial < 2.5) {
-        baseColor *= vec3(0.82, 0.88, 0.98);
-    }
-    else if (vMaterial >= 2.5) {
-        baseColor = mix(
-            baseColor,
-            vec3(0.82, 0.88, 0.96),
-            0.18
-        );
+    vec3 baseColor;
+    if (isModelColor) {
+        // Convert .mtl sRGB diffuse color to linear space to match textures
+        baseColor = pow(max(vColor, vec3(0.0)), vec3(2.2));
+    } else if (isFloor) {
+        baseColor = texture(uFloorTex, vUV).rgb;
+    } else {
+        baseColor = texture(uWallTex, vUV).rgb;
+        if (vMaterial > 1.5 && vMaterial < 2.5) {
+            baseColor *= vec3(0.82, 0.88, 0.98);
+        } else if (vMaterial >= 2.5) {
+            baseColor = mix(baseColor, vec3(0.82, 0.88, 0.96), 0.18);
+        }
     }
 
     vec3 N = normalize(vNormal);
-    vec3 L = normalize(uSunDir);
+    float NdotL = max(dot(N, uSunDir), 0.0);
 
-    float NdotL = max(dot(N, L), 0.0);
+    vec3 ambient = baseColor * vec3(0.18, 0.19, 0.22);
+    vec3 sunlight = baseColor * uSunColor * NdotL * 0.55;
+    float bounce = max(N.y, 0.0) * 0.05;
 
-    // Ambient – znacznie ciemniejszy
-    vec3 ambient = baseColor * vec3(0.12, 0.13, 0.16);
+    vec3 finalColor = ambient + sunlight + baseColor * bounce;
 
-    // Direct sunlight
-    vec3 sunlight = baseColor * uSunColor * NdotL * 0.42;
-
-    // Subtle bounced light
-    float bounce = max(N.y, 0.0) * 0.035;
-
-    vec3 finalColor = ambient + sunlight;
-    finalColor += baseColor * bounce;
-
-    // Wall shading
-    if (!isFloor) {
-        float wallShade = mix(
-            0.65,
-            1.0,
-            smoothstep(-1.0, 2.0, vWorldPos.y)
-        );
-
+    if (!isFloor && !isModelColor) {
+        float wallShade = mix(0.65, 1.0, smoothstep(-1.0, 2.0, vWorldPos.y));
         finalColor *= wallShade;
     }
 
-    // Subtle tone mapping
     finalColor = finalColor / (finalColor + vec3(0.75));
-
-    finalColor = pow(
-        max(finalColor, vec3(0.0)),
-        vec3(1.0 / 2.2)
-    );
+    finalColor = pow(max(finalColor, vec3(0.0)), vec3(1.0 / 2.2));
 
     FragColor = vec4(finalColor, 1.0);
-    NormalColor = vec4(normalize(vViewNormal), 1.0);
+    NormalColor = vec4(viewN, 1.0);
 }
 )";
+
 
 static const char* SSAO_VS = R"(
 #version 330 core
@@ -483,47 +534,65 @@ uniform mat4 uInvProjection;
 uniform vec3 uSamples[16];
 uniform float uRadius;
 uniform float uBias;
+
 vec3 reconstructViewPosition(vec2 uv, float depth) {
     vec4 clip = vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
     vec4 view = uInvProjection * clip;
-    return view.xyz / max(view.w, 0.000001);
+    return view.xyz / view.w;
 }
+
+float reconstructViewZ(float depth) {
+    float ndcZ = depth * 2.0 - 1.0;
+    float z = uInvProjection[2][2] * ndcZ + uInvProjection[3][2];
+    float w = uInvProjection[2][3] * ndcZ + uInvProjection[3][3];
+    return z / w;
+}
+
 float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
     return fract((p3.x + p3.y) * p3.z);
 }
+
 void main() {
     float depth = texture(uDepth, vUV).r;
     if (depth >= 0.999999) { FragColor = 0.0; return; }
+
     vec3 fragPos = reconstructViewPosition(vUV, depth);
     vec3 normal = normalize(texture(uNormal, vUV).xyz);
+
     vec2 seed = floor(gl_FragCoord.xy);
-    vec3 randomVec = normalize(vec3(hash12(seed), hash12(seed + vec2(17.0,31.0)), 0.0) * 2.0 - 1.0);
+    vec3 randomVec = normalize(vec3(hash12(seed), hash12(seed + vec2(17.0, 31.0)), 0.0) * 2.0 - 1.0);
+
     vec3 tangent = randomVec - normal * dot(randomVec, normal);
     if (dot(tangent, tangent) < 0.0001) {
-        tangent = cross(normal, vec3(0.0,1.0,0.0));
-        if (dot(tangent,tangent) < 0.0001) tangent = cross(normal, vec3(1.0,0.0,0.0));
+        tangent = cross(normal, vec3(0.0, 1.0, 0.0));
+        if (dot(tangent, tangent) < 0.0001) tangent = cross(normal, vec3(1.0, 0.0, 0.0));
     }
     tangent = normalize(tangent);
     vec3 bitangent = normalize(cross(normal, tangent));
     mat3 tbn = mat3(tangent, bitangent, normal);
+
     float occlusion = 0.0;
-    for (int i=0; i<16; ++i) {
+    for (int i = 0; i < 16; ++i) {
         vec3 samplePos = fragPos + tbn * uSamples[i] * uRadius;
-        vec4 projected = uProjection * vec4(samplePos,1.0);
+        vec4 projected = uProjection * vec4(samplePos, 1.0);
         projected.xyz /= projected.w;
         vec2 sampleUV = projected.xy * 0.5 + 0.5;
-        if (sampleUV.x<0.0 || sampleUV.x>1.0 || sampleUV.y<0.0 || sampleUV.y>1.0) continue;
-        float sampleDepth = texture(uDepth,sampleUV).r;
+        if (sampleUV.x < 0.0 || sampleUV.x > 1.0 || sampleUV.y < 0.0 || sampleUV.y > 1.0) continue;
+
+        float sampleDepth = texture(uDepth, sampleUV).r;
         if (sampleDepth >= 0.999999) continue;
-        vec3 sampleViewPos = reconstructViewPosition(sampleUV,sampleDepth);
-        float rangeCheck = smoothstep(0.0,1.0,uRadius/max(abs(fragPos.z-sampleViewPos.z),0.0001));
-        if (sampleViewPos.z >= samplePos.z + uBias) occlusion += rangeCheck;
+
+        float sampleViewZ = reconstructViewZ(sampleDepth);
+        float rangeCheck = smoothstep(0.0, 1.0, uRadius / max(abs(fragPos.z - sampleViewZ), 0.0001));
+        if (sampleViewZ >= samplePos.z + uBias) occlusion += rangeCheck;
     }
-    FragColor = clamp(occlusion/16.0,0.0,1.0);
+
+    FragColor = clamp(occlusion / 16.0, 0.0, 1.0);
 }
 )";
+
 
 static const char* COMPOSITE_FS = R"(
 #version 330 core
@@ -531,8 +600,13 @@ in vec2 vUV;
 out vec4 FragColor;
 uniform sampler2D uSceneColor;
 uniform sampler2D uAO;
+uniform sampler2D uDepth;
 uniform vec2 uTexelSize;
 uniform float uStrength;
+uniform float uMotionBlurEnabled;
+uniform float uMotionBlurIntensity;
+uniform mat4 uCurrentInvViewProjection;
+uniform mat4 uPreviousViewProjection;
 void main() {
     float ao=0.0;
     for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x)
@@ -540,10 +614,29 @@ void main() {
     ao /= 9.0;
     vec4 color=texture(uSceneColor,vUV);
     color.rgb *= 1.0-clamp(ao*uStrength,0.0,0.85);
+    // Camera-only velocity: reconstruct this pixel's world position and
+    // compare its current/previous projection. Dynamic objects are not
+    // rendered into the velocity source and are intentionally excluded.
+    if (uMotionBlurEnabled > 0.5) {
+        float depth = texture(uDepth, vUV).r;
+        if (depth < 0.99999) {
+            vec4 world = uCurrentInvViewProjection * vec4(vUV * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+            world /= max(world.w, 0.00001);
+            vec4 previous = uPreviousViewProjection * world;
+            vec2 previousUV = previous.xy / max(previous.w, 0.00001) * 0.5 + 0.5;
+            vec2 velocity = clamp((vUV - previousUV) * uMotionBlurIntensity, vec2(-0.035), vec2(0.035));
+            vec3 accumulated = color.rgb;
+            for (int i = 1; i <= 4; ++i) {
+                float t = float(i) / 4.0;
+                accumulated += texture(uSceneColor, clamp(vUV - velocity * t, 0.001, 0.999)).rgb;
+                accumulated += texture(uSceneColor, clamp(vUV + velocity * t, 0.001, 0.999)).rgb;
+            }
+            color.rgb = accumulated / 9.0;
+        }
+    }
     FragColor=color;
 }
 )";
-
 
 static const char* UI_VS = R"(
 #version 330 core
@@ -559,18 +652,19 @@ const vec2 ARROW[3] = vec2[](vec2(0.0,-0.14), vec2(-0.09,0.10), vec2(0.09,0.10))
 void main() {
     vec2 c;
     if (uMode < 0.5) {
-        c = QUAD[gl_VertexID]; // Minimapa
+        c = QUAD[gl_VertexID]; // Minimap
     } else if (uMode < 1.5) {
-        vec2 a = ARROW[gl_VertexID]; // Strzałka
+        vec2 a = ARROW[gl_VertexID]; // arrow
         c = vec2(uArrowCos * a.x + uArrowSin * a.y, -uArrowSin * a.x + uArrowCos * a.y);
     } else {
-        c = QUAD[gl_VertexID]; // Celownik (Crosshair)
+        c = QUAD[gl_VertexID]; // crosshair
     }
     vUV = c * 0.5;
     
-    // Dla celownika (uMode == 2.0) używamy stałej pozycji (0,0) i małego rozmiaru
     if (uMode > 1.5) {
-        gl_Position = vec4(c * 0.06, 0.0, 1.0); // Rysujemy na środku ekranu
+        // Aspect-correct using the minimap's square uHalfSize ratio!
+        float aspect = (uHalfSize.y > 0.0001) ? (uHalfSize.x / uHalfSize.y) : 1.0;
+        gl_Position = vec4(c.x * 0.06 * aspect, c.y * 0.06, 0.0, 1.0);
     } else {
         gl_Position = vec4(uCenter.x + c.x * uHalfSize.x, uCenter.y - c.y * uHalfSize.y, 0.0, 1.0);
     }
@@ -593,9 +687,8 @@ uniform vec2 uMapOrigin;
 uniform float uMapWorldSize;
 
 void main() {
-    // CROSSHAIR — minimalistyczny błękit w stylu Portal
+    // CROSSHAIR
     if (uMode > 1.5) {
-        // Obsługa obu typowych zakresów UV.
         vec2 p = abs(vUV);
 
         bool verticalArm =
@@ -613,20 +706,19 @@ void main() {
         } else {
             discard;
         }
-
         return;
     }
 
-    // Kształt okrągłej minimapy
-    if (length(vUV) > 0.5) discard;
+    float dist = length(vUV);
+    if (dist > 0.505) discard;
 
-    // Znacznik gracza
+    // Player arrow in minimap
     if (uMode > 0.5) {
         FragColor = vec4(0.30, 0.76, 1.0, 1.0);
         return;
     }
 
-    // Tekstura mapy
+    // Map texture
     vec2 l = vUV * 2.0 * uWorldRadius;
     vec2 w = uPlayerXZ + vec2(
         uMapCos * l.x + uMapSin * l.y,
@@ -642,9 +734,32 @@ void main() {
         ? tex.a : 0.0;
 
     vec3 col = mix(vec3(0.04, 0.05, 0.07), tex.rgb, inside);
-    col = mix(col, vec3(0.9), smoothstep(0.455, 0.47, length(vUV)));
+    col = mix(col, vec3(0.9), smoothstep(0.455, 0.47, dist));
 
-    FragColor = vec4(col, 0.85);
+    float edgeAlpha = 1.0 - smoothstep(0.492, 0.502, dist);
+    FragColor = vec4(col, 0.85 * edgeAlpha);
+}
+)";
+
+static const char* INTRO_FS = R"(
+#version 330 core
+in vec2 vUV;
+out vec4 FragColor;
+uniform float uTime;
+void main() {
+    vec2 p = vUV * 2.0 - 1.0;
+    float vignette = 1.0 - smoothstep(0.25, 1.35, dot(p, p));
+    float pulse = 0.55 + 0.45 * sin(uTime * 3.0);
+    vec3 colour = mix(vec3(0.015, 0.01, 0.04), vec3(0.21, 0.02, 0.36), vignette);
+    float band = smoothstep(0.035, 0.0, abs(p.y + 0.10 * sin(p.x * 8.0 + uTime * 2.0)));
+    colour += vec3(0.10, 0.55, 0.90) * band * pulse;
+    // A native graphic mark: two lens-like circles and a warm center.
+    float l = smoothstep(0.24, 0.21, length(p - vec2(-0.16, 0.05)));
+    float r = smoothstep(0.24, 0.21, length(p - vec2( 0.16, 0.05)));
+    colour += vec3(0.20, 0.85, 0.92) * (l + r) * 0.8;
+    float fadeIn = smoothstep(0.0, 0.55, uTime);
+    float fadeOut = 1.0 - smoothstep(3.75, 4.5, uTime);
+    FragColor = vec4(colour * fadeIn * fadeOut, 1.0);
 }
 )";
 
@@ -943,7 +1058,7 @@ OpenGLEngine::~OpenGLEngine() {
 
     const GLuint programs[] = {
         skyboxShader_, sceneShader_, uiShader_, ssaoShader_, compositeShader_,
-        gunShader_, muzzleShader_, menuShader_
+        gunShader_, muzzleShader_, menuShader_, introShader_
     };
     for (const GLuint program : programs) {
         if (program != 0) {
@@ -1007,6 +1122,7 @@ void OpenGLEngine::setupGL() {
     gunShader_    = makeShader(GUN_VS, GUN_FS);
     muzzleShader_ = makeShader(MUZZLE_VS, MUZZLE_FS);
     menuShader_ = makeShader(MENU_VS, MENU_FS);
+    introShader_ = makeShader(SSAO_VS, INTRO_FS);
 
     makeQuadVAO(skyboxVAO_, skyboxVBO_);
     makeQuadVAO(quadVAO_, quadVBO_);
@@ -1182,7 +1298,10 @@ void OpenGLEngine::setSceneAssets(const Image& bg, const Image& map, const Image
 void OpenGLEngine::drawFrame(const Scene& scene, const glm::vec3& playerPos,
                              float playerYaw, const Minimap& minimap,
                              const Camera& camera, bool isShooting,
-                             const std::vector<Enemy>& enemies) {
+                             const std::vector<Enemy>& enemies,
+                             const std::vector<DynamicPropState>& physicsProps,
+                             float weaponHolster,
+                             const std::string& interactionHint) {
     int w,h;
     glfwGetFramebufferSize(window_,&w,&h);
     if(w==0||h==0){glfwWaitEvents();return;}
@@ -1191,6 +1310,8 @@ void OpenGLEngine::drawFrame(const Scene& scene, const glm::vec3& playerPos,
     glClearColor(0,0,0,1);
     glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
     drawSkybox(camera,w,h);
+    const glm::mat4 currentViewProjection = camera.projection(float(w) / float(h)) * camera.view();
+    if (!hasPreviousViewProjection_) previousViewProjection_ = currentViewProjection;
 
     if(ensureSsaoTargets(w,h)) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER,0);
@@ -1236,8 +1357,14 @@ void OpenGLEngine::drawFrame(const Scene& scene, const glm::vec3& playerPos,
         glUniform1i(glGetUniformLocation(compositeShader_,"uSceneColor"),0);
         glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,ssaoColorTex_);
         glUniform1i(glGetUniformLocation(compositeShader_,"uAO"),1);
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D,sceneDepthTex_);
+        glUniform1i(glGetUniformLocation(compositeShader_,"uDepth"),2);
         glUniform2f(glGetUniformLocation(compositeShader_,"uTexelSize"),1.0f/w,1.0f/h);
         glUniform1f(glGetUniformLocation(compositeShader_,"uStrength"),0.85f);
+        glUniform1f(glGetUniformLocation(compositeShader_,"uMotionBlurEnabled"), motionBlur_.enabled ? 1.0f : 0.0f);
+        glUniform1f(glGetUniformLocation(compositeShader_,"uMotionBlurIntensity"), motionBlur_.intensity);
+        glUniformMatrix4fv(glGetUniformLocation(compositeShader_,"uCurrentInvViewProjection"),1,GL_FALSE,glm::value_ptr(glm::inverse(currentViewProjection)));
+        glUniformMatrix4fv(glGetUniformLocation(compositeShader_,"uPreviousViewProjection"),1,GL_FALSE,glm::value_ptr(previousViewProjection_));
         glBindVertexArray(quadVAO_);
         glDrawArrays(GL_TRIANGLES,0,6);
 
@@ -1255,10 +1382,109 @@ void OpenGLEngine::drawFrame(const Scene& scene, const glm::vec3& playerPos,
     }
 
     glEnable(GL_DEPTH_TEST);
+    drawPhysicsProps(physicsProps, camera);
     for(const auto& enemy:enemies) enemy.draw(*this,camera);
-    drawGun(camera,w,h,isShooting,scene,playerPos);
+    drawGun(camera,w,h,isShooting,scene,playerPos,weaponHolster);
     drawMinimap(scene,minimap,minimap.build(scene,playerPos,playerYaw,camera.yaw,w,h));
     renderHealthbar(w,h);
+    drawInteractionHint(interactionHint, w, h);
+    previousViewProjection_ = currentViewProjection;
+    hasPreviousViewProjection_ = true;
+}
+
+void OpenGLEngine::drawIntro(float elapsedSeconds) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glClearColor(0.01f, 0.005f, 0.03f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(introShader_);
+    glUniform1f(glGetUniformLocation(introShader_, "uTime"), std::max(0.0f, elapsedSeconds));
+    glBindVertexArray(quadVAO_);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindVertexArray(0);
+    glEnable(GL_DEPTH_TEST);
+}
+
+namespace {
+const char* consoleGlyph(char character) {
+    const char c = static_cast<char>(std::toupper(static_cast<unsigned char>(character)));
+    switch (c) {
+        case 'A': return "01110100011000111111100011000110001"; case 'B': return "11110100011000111110100011000111110";
+        case 'C': return "01111100001000010000100001000001111"; case 'D': return "11110100011000110001100011000111110";
+        case 'E': return "11111100001000011110100001000011111"; case 'F': return "11111100001000011110100001000010000";
+        case 'G': return "01111100001000010111100011000101111"; case 'H': return "10001100011000111111100011000110001";
+        case 'I': return "11111001000010000100001000010011111"; case 'J': return "001110001000010000101001001100";
+        case 'K': return "10001100101010011000101001001010001"; case 'L': return "10000100001000010000100001000011111";
+        case 'M': return "10001110111010110101100011000110001"; case 'N': return "10001110011010110011100011000110001";
+        case 'O': return "01110100011000110001100011000101110"; case 'P': return "11110100011000111110100001000010000";
+        case 'Q': return "01110100011000110001101011001001101"; case 'R': return "11110100011000111110101001001010001";
+        case 'S': return "01111100001000001110000010000111110"; case 'T': return "11111001000010000100001000010000100";
+        case 'U': return "10001100011000110001100011000101110"; case 'V': return "10001100011000110001010100010000100";
+        case 'W': return "10001100011000110101101011010101010"; case 'X': return "10001100010101000100010101000110001";
+        case 'Y': return "10001100010101000100001000010000100"; case 'Z': return "11111000010001000100010001000011111";
+        case '0': return "01110100011001110101110011000101110"; case '1': return "00100011000010000100001000010001110";
+        case '2': return "011101000100001000100010001000011111"; case '3': return "11110000010000101110000010000111110";
+        case '4': return "00010001100101010010111110001000010"; case '5': return "11111100001111000001000011000101110";
+        case '6': return "00111010001000011110100011000101110"; case '7': return "11111000010001000100010000100001000";
+        case '8': return "01110100011000101110100011000101110"; case '9': return "01110100011000101111000010001011100";
+        case ':': return "00000001000000000000001000000000000"; case '.': return "00000000000000000000000000011000110";
+        case '-': return "00000000000000001110000000000000000"; case '>': return "10000010000001000010000010000010000";
+        case '/': return "00001000100010000100010001000010000"; case '_': return "00000000000000000000000000000011111";
+        case ' ': return "00000000000000000000000000000000000"; default: return "11111100010001000100000000001000100";
+    }
+}
+}
+
+void OpenGLEngine::drawDeveloperConsole(const DeveloperConsole& console) {
+    if (!console.visible()) return;
+    int width = 0, height = 0;
+    glfwGetFramebufferSize(window_, &width, &height);
+    if (width <= 0 || height <= 0) return;
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(menuShader_);
+    glBindVertexArray(quadVAO_);
+    glUniform1f(glGetUniformLocation(menuShader_, "uUseTex"), 0.0f);
+    auto rect = [&](float x, float y, float halfWidth, float halfHeight, const glm::vec4& color) {
+        glUniform2f(glGetUniformLocation(menuShader_, "uCenter"), x, y);
+        glUniform2f(glGetUniformLocation(menuShader_, "uHalfSize"), halfWidth, halfHeight);
+        glUniform4fv(glGetUniformLocation(menuShader_, "uColor"), 1, glm::value_ptr(color));
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    };
+    rect(0.f, 0.34f, 0.98f, 0.64f, {0.008f, 0.012f, 0.020f, 0.88f});
+    rect(0.f, -0.24f, 0.98f, 0.002f, {0.28f, 0.74f, 0.96f, 0.80f});
+    const float pixelX = 2.0f / static_cast<float>(width);
+    const float pixelY = 2.0f / static_cast<float>(height);
+    auto text = [&](std::string_view value, float x, float y, glm::vec4 color) {
+        constexpr float scale = 2.0f;
+        for (const char character : value) {
+            const char* glyph = consoleGlyph(character);
+            for (int row = 0; row < 7; ++row) for (int column = 0; column < 5; ++column)
+                if (glyph[row * 5 + column] == '1')
+                    rect(x + (column * scale + scale * 0.5f) * pixelX,
+                         y - (row * scale + scale * 0.5f) * pixelY,
+                         scale * pixelX * 0.5f, scale * pixelY * 0.5f, color);
+            x += 6.0f * scale * pixelX;
+            if (x > 0.95f) break;
+        }
+    };
+    text("VCUST DEVELOPER CONSOLE  |  ` OR F1 TO CLOSE", -0.95f, 0.94f, {0.38f, 0.84f, 1.0f, 1.0f});
+    const auto& lines = console.output();
+    const std::size_t first = lines.size() > 18 ? lines.size() - 18 : 0;
+    float y = 0.86f;
+    for (std::size_t index = first; index < lines.size(); ++index, y -= 0.055f)
+        text(lines[index], -0.95f, y, {0.84f, 0.89f, 0.94f, 1.0f});
+    rect(0.f, -0.88f, 0.97f, 0.075f, {0.015f, 0.045f, 0.070f, 0.96f});
+    text("> " + console.input() + "_", -0.95f, -0.90f, {0.65f, 0.94f, 1.0f, 1.0f});
+    glBindVertexArray(0);
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+}
+
+void OpenGLEngine::setMotionBlurConfig(MotionBlurConfig config) {
+    motionBlur_.enabled = config.enabled;
+    motionBlur_.intensity = std::clamp(config.intensity, 0.0f, 2.0f);
 }
 
 void OpenGLEngine::drawSkybox(const Camera& camera, int w, int h) {
@@ -1286,7 +1512,8 @@ void OpenGLEngine::drawScene(const Scene& scene, const Camera& camera, const glm
     glUseProgram(sceneShader_);
     glUniform1f(glGetUniformLocation(sceneShader_, "uUseVertexMaterial"), 0.0f);
     glUniform1f(glGetUniformLocation(sceneShader_, "uUseSolidColor"), 0.0f);
-    glUniform1f(glGetUniformLocation(sceneShader_, "uUseMtlMaterial"), 0.0f);
+    glUniform1f(glGetUniformLocation(sceneShader_, "uUseModelMatrix"), 0.0f);
+    glUniformMatrix4fv(glGetUniformLocation(sceneShader_, "uModel"), 1, GL_FALSE, glm::value_ptr(glm::mat4(1.f)));
     int w, h;
     glfwGetFramebufferSize(window_, &w, &h);
     const float aspect = float(w) / float(h);
@@ -1334,6 +1561,11 @@ void OpenGLEngine::drawScene(const Scene& scene, const Camera& camera, const glm
              
     for (const Aabb& w : scene.walls)
         drawCube(w.min, w.max, {0.72f, 0.28f, 0.22f, 0.0f});
+
+    // Props are procedural cubes for now: they share the scene shader, receive
+    // the existing sun/SSAO treatment, and have collision from Scene::blocked.
+    for (const SceneProp& prop : scene.props)
+        drawCube(prop.bounds.min, prop.bounds.max, prop.color);
 
     if (!scene.brushVertices.empty()) {
         if (brushMeshRevision_ != scene.brushMeshRevision) {
@@ -1394,8 +1626,15 @@ glm::vec3 OpenGLEngine::calculateEnvironmentLight(const glm::vec3& playerPos, co
     return glm::clamp(ambientColor, glm::vec3(0.0f), glm::vec3(1.5f));
 }
 
-void OpenGLEngine::drawGun(const Camera& camera, int w, int h, bool isShooting, const Scene& scene, const glm::vec3& playerPos) {
+void OpenGLEngine::drawGun(const Camera& camera, int w, int h, bool isShooting, const Scene& scene, const glm::vec3& playerPos, float weaponHolster) {
     glClear(GL_DEPTH_BUFFER_BIT);
+    const float holster = std::clamp(weaponHolster, 0.f, 1.f);
+    if (holster >= 0.995f) {
+        // Fully holstered while carrying — keep weapon state alive, just skip draw.
+        lastFrameTime_ = glfwGetTime();
+        return;
+    }
+
     glUseProgram(gunShader_);
 
     const double now = glfwGetTime();
@@ -1404,8 +1643,11 @@ void OpenGLEngine::drawGun(const Camera& camera, int w, int h, bool isShooting, 
         : (1.0f / 60.0f);
     lastFrameTime_ = now;
 
+    // Carrying blocks fire so LMB can throw without shooting through the prop.
+    const bool canShoot = isShooting && holster < 0.05f;
+
     // 1. Logika strzelania
-    if (isShooting && fireCooldown_ <= 0.0f) {
+    if (canShoot && fireCooldown_ <= 0.0f) {
         shotPulse_ = 1.0f;        
         fireCooldown_ = 0.1f;     
         muzzleLightPulse_ = 1.0f; // NOWE: Uruchamiamy błysk światła
@@ -1445,12 +1687,15 @@ void OpenGLEngine::drawGun(const Camera& camera, int w, int h, bool isShooting, 
     glUniformMatrix4fv(glGetUniformLocation(gunShader_, "uProj"), 1, GL_FALSE, glm::value_ptr(proj));
     glUniformMatrix4fv(glGetUniformLocation(gunShader_, "uView"), 1, GL_FALSE, glm::value_ptr(view));
 
-    glUniform3f(glGetUniformLocation(gunShader_, "uGunOffset"), 0.25f, -0.25f + recoilY, -0.5f + recoilZ); 
+    const float holsterY = holster * -0.55f;
+    const float holsterZ = holster * 0.35f;
+    glUniform3f(glGetUniformLocation(gunShader_, "uGunOffset"),
+                0.25f, -0.25f + recoilY + holsterY, -0.5f + recoilZ + holsterZ);
     glm::mat4 gunRot = glm::rotate(glm::mat4(1.0f), glm::radians(180.f), glm::vec3(0.f, 1.f, 0.f)); 
-    gunRot = glm::rotate(gunRot, glm::radians(currentRecoil_ * 3.0f), glm::vec3(1.f, 0.f, 0.f));
+    gunRot = glm::rotate(gunRot, glm::radians(currentRecoil_ * 3.0f + holster * 25.f), glm::vec3(1.f, 0.f, 0.f));
     glUniformMatrix4fv(glGetUniformLocation(gunShader_, "uGunRot"), 1, GL_FALSE, glm::value_ptr(gunRot));
     
-    glUniform1f(glGetUniformLocation(gunShader_, "uFlash"), flash);
+    glUniform1f(glGetUniformLocation(gunShader_, "uFlash"), holster > 0.2f ? 0.f : flash);
 
     // 4. DYNAMICZNE OŚWIETLENIE OTOCZENIA
     glm::vec3 envLight = calculateEnvironmentLight(playerPos, scene);
@@ -1476,7 +1721,7 @@ void OpenGLEngine::drawGun(const Camera& camera, int w, int h, bool isShooting, 
     glBindVertexArray(0);
 
     // 6. Rysowanie Muzzle Flash (Bloom)
-    if (shotPulse_ > 0.0f) {
+    if (shotPulse_ > 0.0f && holster < 0.2f) {
         glUseProgram(muzzleShader_);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE); 
@@ -1502,6 +1747,100 @@ void OpenGLEngine::setGunAssets(const std::string& objPath, const Image& texImag
     }
     if (gunTexture_) glDeleteTextures(1, &gunTexture_);
     gunTexture_ = makeTexture(texImage);
+}
+
+bool OpenGLEngine::ensurePropModel(const std::string& modelPath) {
+    if (modelPath.empty()) return false;
+    auto existing = propModels_.find(modelPath);
+    if (existing != propModels_.end()) return existing->second.vao != 0;
+    Model model;
+    if (!model.load(modelPath)) {
+        std::cerr << "Failed to load prop model: " << modelPath << '\n';
+        propModels_.emplace(modelPath, Model{});
+        return false;
+    }
+    std::cout << "Loaded prop model: " << modelPath << '\n';
+    propModels_.emplace(modelPath, std::move(model));
+    return true;
+}
+
+void OpenGLEngine::clearPropModels() {
+    propModels_.clear();
+}
+
+void OpenGLEngine::drawPhysicsProps(const std::vector<DynamicPropState>& props, const Camera& camera) {
+    if (props.empty()) return;
+    int w = 0, h = 0;
+    glfwGetFramebufferSize(window_, &w, &h);
+    if (w <= 0 || h <= 0) return;
+
+    const glm::mat4 view = camera.view();
+    const glm::mat4 vp = camera.projection(static_cast<float>(w) / static_cast<float>(h)) * view;
+    glUseProgram(sceneShader_);
+    glUniformMatrix4fv(glGetUniformLocation(sceneShader_, "uVP"), 1, GL_FALSE, glm::value_ptr(vp));
+    glUniformMatrix4fv(glGetUniformLocation(sceneShader_, "uView"), 1, GL_FALSE, glm::value_ptr(view));
+    glUniform1f(glGetUniformLocation(sceneShader_, "uUseVertexMaterial"), 0.0f);
+    glUniform1f(glGetUniformLocation(sceneShader_, "uUseSolidColor"), 2.0f);
+    glUniform1f(glGetUniformLocation(sceneShader_, "uUseModelMatrix"), 1.0f);
+    glUniform1f(glGetUniformLocation(sceneShader_, "uAnimPhase"), 0.0f);
+    glUniform1f(glGetUniformLocation(sceneShader_, "uModelYaw"), 0.0f);
+    glUniform3f(glGetUniformLocation(sceneShader_, "uOffset"), 0.f, 0.f, 0.f);
+    glUniform3f(glGetUniformLocation(sceneShader_, "uScale"), 1.f, 1.f, 1.f);
+    glUniform4f(glGetUniformLocation(sceneShader_, "uColor"), 0.55f, 0.35f, 0.18f, 1.0f);
+    glUniform3f(glGetUniformLocation(sceneShader_, "uSunDir"), 0.45f, 0.80f, 0.38f);
+    glUniform3f(glGetUniformLocation(sceneShader_, "uSunColor"), 1.0f, 0.96f, 0.90f);
+
+    for (const DynamicPropState& prop : props) {
+        auto it = propModels_.find(prop.modelPath);
+        if (it == propModels_.end() || it->second.vao == 0 || it->second.indexCount <= 0) continue;
+        glUniformMatrix4fv(
+            glGetUniformLocation(sceneShader_, "uModel"), 1, GL_FALSE, glm::value_ptr(prop.modelMatrix));
+        glBindVertexArray(it->second.vao);
+        glDrawElements(GL_TRIANGLES, it->second.indexCount, GL_UNSIGNED_INT, nullptr);
+    }
+    glBindVertexArray(0);
+    glUniform1f(glGetUniformLocation(sceneShader_, "uUseModelMatrix"), 0.0f);
+}
+
+void OpenGLEngine::drawInteractionHint(const std::string& hint, int w, int h) {
+    if (hint.empty() || w <= 0 || h <= 0) return;
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(menuShader_);
+    glBindVertexArray(quadVAO_);
+    glUniform1f(glGetUniformLocation(menuShader_, "uUseTex"), 0.0f);
+
+    auto rect = [&](float x, float y, float halfWidth, float halfHeight, const glm::vec4& color) {
+        glUniform2f(glGetUniformLocation(menuShader_, "uCenter"), x, y);
+        glUniform2f(glGetUniformLocation(menuShader_, "uHalfSize"), halfWidth, halfHeight);
+        glUniform4fv(glGetUniformLocation(menuShader_, "uColor"), 1, glm::value_ptr(color));
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    };
+
+    const float pixelX = 2.0f / static_cast<float>(w);
+    const float pixelY = 2.0f / static_cast<float>(h);
+    constexpr float scale = 2.0f;
+    const float textWidth = static_cast<float>(hint.size()) * 6.0f * scale * pixelX;
+    rect(0.f, -0.62f, textWidth * 0.5f + 0.03f, 0.045f, {0.02f, 0.03f, 0.05f, 0.55f});
+
+    float x = -textWidth * 0.5f;
+    const float y = -0.60f;
+    for (const char character : hint) {
+        const char* glyph = consoleGlyph(character);
+        for (int row = 0; row < 7; ++row)
+            for (int column = 0; column < 5; ++column)
+                if (glyph[row * 5 + column] == '1')
+                    rect(x + (column * scale + scale * 0.5f) * pixelX,
+                         y - (row * scale + scale * 0.5f) * pixelY,
+                         scale * pixelX * 0.5f, scale * pixelY * 0.5f,
+                         {0.86f, 0.90f, 0.94f, 0.92f});
+        x += 6.0f * scale * pixelX;
+    }
+
+    glBindVertexArray(0);
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
 }
 
 void OpenGLEngine::setEnemyAssets(const std::string& objPath) {
@@ -1719,6 +2058,9 @@ void OpenGLEngine::renderHealthbar(int w, int h) {
 void OpenGLEngine::drawEnemyModel(
     const std::string& objectName,
     const glm::vec3& position,
+    float yaw,
+    float animPhase,
+    const glm::vec4& color,
     const Camera& camera
 ) {
     Model* model = nullptr;
@@ -1757,6 +2099,8 @@ void OpenGLEngine::drawEnemyModel(
     );
 
     const glm::vec3 scale(modelScale);
+    // Enemy positions are stored at the old cube center (Y = 0.5).
+    // The OBJ meshes are authored with their feet at Y = 0.
     const glm::vec3 offset = position - glm::vec3(0.0f, 0.5f, 0.0f);
     glUniform3fv(
         glGetUniformLocation(sceneShader_, "uOffset"),
@@ -1766,71 +2110,34 @@ void OpenGLEngine::drawEnemyModel(
         glGetUniformLocation(sceneShader_, "uScale"),
         1, glm::value_ptr(scale)
     );
+    glUniform4fv(
+        glGetUniformLocation(sceneShader_, "uColor"),
+        1, glm::value_ptr(color)
+    );
     glUniform1f(
         glGetUniformLocation(sceneShader_, "uUseVertexMaterial"), 0.0f
     );
     glUniform1f(
-        glGetUniformLocation(sceneShader_, "uUseSolidColor"), 0.0f
+        glGetUniformLocation(sceneShader_, "uUseSolidColor"), 2.0f
     );
     glUniform1f(
-        glGetUniformLocation(sceneShader_, "uUseMtlMaterial"), 1.0f
+        glGetUniformLocation(sceneShader_, "uUseModelMatrix"), 0.0f
     );
-    const glm::vec3 cameraPosition = camera.eyePosition();
-    glUniform3fv(
-        glGetUniformLocation(sceneShader_, "uCameraPos"),
-        1, glm::value_ptr(cameraPosition)
+    glUniform1f(
+        glGetUniformLocation(sceneShader_, "uModelYaw"), yaw
+    );
+    glUniform1f(
+        glGetUniformLocation(sceneShader_, "uAnimPhase"), animPhase
     );
 
+    
+    glUniform3f(glGetUniformLocation(sceneShader_, "uSunDir"), 0.45f, 0.80f, 0.38f);
+    glUniform3f(glGetUniformLocation(sceneShader_, "uSunColor"), 1.0f, 0.96f, 0.90f);
     glBindVertexArray(model->vao);
-    const bool blendWasEnabled = glIsEnabled(GL_BLEND) == GL_TRUE;
-
-    for (const auto& material : model->materialBatches) {
-        const glm::vec4 diffuseColor(material.diffuse, 1.0f);
-        glUniform4fv(
-            glGetUniformLocation(sceneShader_, "uColor"),
-            1, glm::value_ptr(diffuseColor)
-        );
-        glUniform3fv(
-            glGetUniformLocation(sceneShader_, "uMaterialAmbient"),
-            1, glm::value_ptr(material.ambient)
-        );
-        glUniform3fv(
-            glGetUniformLocation(sceneShader_, "uMaterialSpecular"),
-            1, glm::value_ptr(material.specular)
-        );
-        glUniform1f(
-            glGetUniformLocation(sceneShader_, "uMaterialShininess"),
-            material.shininess
-        );
-        glUniform1f(
-            glGetUniformLocation(sceneShader_, "uMaterialOpacity"),
-            material.opacity
-        );
-
-        const bool transparent = material.opacity < 0.999f;
-        if (transparent) {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        } else if (!blendWasEnabled) {
-            glDisable(GL_BLEND);
-        }
-
-        glDrawElements(
-            GL_TRIANGLES,
-            static_cast<GLsizei>(material.indexCount),
-            GL_UNSIGNED_INT,
-            reinterpret_cast<const void*>(
-                static_cast<std::uintptr_t>(material.firstIndex) *
-                sizeof(unsigned int)
-            )
-        );
-    }
-
-    if (!blendWasEnabled) glDisable(GL_BLEND);
-    glBindVertexArray(0);
-    glUniform1f(
-        glGetUniformLocation(sceneShader_, "uUseMtlMaterial"), 0.0f
+    glDrawElements(
+        GL_TRIANGLES, model->indexCount, GL_UNSIGNED_INT, nullptr
     );
+    glBindVertexArray(0);
 }
 
 void OpenGLEngine::drawMenu() {

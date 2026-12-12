@@ -35,6 +35,8 @@ private:
     float attackRange_;
     float attackCooldown_;
     float currentCooldown_;
+    float yaw_ = 0.0f;
+    float animPhase_ = 0.0f;
 
     void initStats();
 };

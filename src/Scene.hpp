@@ -12,6 +12,27 @@
 
 struct Aabb { glm::vec3 min{0.f}, max{0.f}; };
 
+// A lightweight procedural prop.  It deliberately uses the same cube mesh and
+// collision queries as legacy map geometry so props stay data-driven and work
+// in both rendering and gameplay without a second scene graph.
+struct SceneProp {
+    std::string name;
+    Aabb bounds;
+    glm::vec4 color{1.f};
+    bool solid{true};
+};
+
+// Data-driven OBJ prop spawn request. Physics + rendering own the live instance.
+struct SceneModelProp {
+    std::string name;
+    std::string modelPath; // relative to content/, e.g. models/props/barrel01.obj
+    glm::vec3 position{0.f};
+    float yawDegrees{0.f};
+    float scale{0.5f};
+    float mass{25.f};
+    bool interactable{true};
+};
+
 enum class BrushMaterial : std::uint8_t {
     Wall = 0,       // wall_tex, optionally grayscale according to the current shader
     Floor = 1,      // floor_tex
@@ -61,6 +82,10 @@ struct Scene {
     
     std::vector<Aabb> walls;
     std::vector<Aabb> floors; // NOWE: Wielokrotne podłogi
+    std::vector<SceneProp> props;
+    std::vector<SceneModelProp> modelProps;
+    // Filled at runtime from dynamic physics props for player capsule queries.
+    std::vector<Aabb> dynamicObstacles;
 
     // New convex brush world geometry. Legacy AABB maps remain supported.
     std::vector<ConvexBrush> brushes;
@@ -141,12 +166,24 @@ struct Scene {
             const float dz = p.z - std::clamp(p.z, w.min.z, w.max.z);
             if (dx * dx + dz * dz < r * r) return true;
         }
+        for (const SceneProp& prop : props) {
+            if (!prop.solid || p.y + height < prop.bounds.min.y || p.y > prop.bounds.max.y) continue;
+            const float dx = p.x - std::clamp(p.x, prop.bounds.min.x, prop.bounds.max.x);
+            const float dz = p.z - std::clamp(p.z, prop.bounds.min.z, prop.bounds.max.z);
+            if (dx * dx + dz * dz < r * r) return true;
+        }
+        for (const Aabb& obstacle : dynamicObstacles) {
+            if (p.y + height < obstacle.min.y || p.y > obstacle.max.y) continue;
+            const float dx = p.x - std::clamp(p.x, obstacle.min.x, obstacle.max.x);
+            const float dz = p.z - std::clamp(p.z, obstacle.min.z, obstacle.max.z);
+            if (dx * dx + dz * dz < r * r) return true;
+        }
         return false;
     }
 
-    glm::vec3 move(glm::vec3 p, const glm::vec3& d, float r) const {
-        glm::vec3 t = p; t.x += d.x; if (!blocked(t, r)) p = t;
-        t = p;           t.z += d.z; if (!blocked(t, r)) p = t;
+    glm::vec3 move(glm::vec3 p, const glm::vec3& d, float r, float height = 1.8f) const {
+        glm::vec3 t = p; t.x += d.x; if (!blocked(t, r, height)) p = t;
+        t = p;           t.z += d.z; if (!blocked(t, r, height)) p = t;
         return p;
     }
 

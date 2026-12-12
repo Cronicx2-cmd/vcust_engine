@@ -1,8 +1,10 @@
 #include "Model.hpp"
 #define TINYOBJLOADER_IMPLEMENTATION
 #include "external/tiny_obj_loader.h"
+#include <algorithm>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 bool Model::load(const std::string& path) {
@@ -15,76 +17,62 @@ bool Model::load(const std::string& path, const std::string& objectName) {
     std::vector<tinyobj::material_t> materials;
     std::string warn, err;
 
-    std::string mtlBaseDir = std::filesystem::path(path).parent_path().string();
-    if (!mtlBaseDir.empty() &&
-        mtlBaseDir.back() != '/' && mtlBaseDir.back() != '\\') {
-        mtlBaseDir.push_back(std::filesystem::path::preferred_separator);
-    }
+    const std::string mtlDir =
+        std::filesystem::path(path).parent_path().string();
 
     const bool ret = tinyobj::LoadObj(
         &attrib, &shapes, &materials, &warn, &err,
-        path.c_str(), mtlBaseDir.empty() ? nullptr : mtlBaseDir.c_str()
+        path.c_str(), mtlDir.empty() ? nullptr : mtlDir.c_str()
     );
-    if (!warn.empty()) std::cout << "OBJ/MTL warning: " << warn << std::endl;
-    if (!err.empty()) std::cerr << "OBJ/MTL error: " << err << std::endl;
+    if (!warn.empty()) std::cout << "WARN: " << warn << std::endl;
+    if (!err.empty()) std::cerr << "ERR: " << err << std::endl;
     if (!ret) return false;
 
     std::vector<float> vertices;
     std::vector<unsigned int> indices;
-    materialBatches.clear();
-
-    auto materialFor = [&](int materialId) {
-        ModelMaterialBatch material;
-        if (materialId >= 0 &&
-            static_cast<std::size_t>(materialId) < materials.size()) {
-            const auto& source = materials[static_cast<std::size_t>(materialId)];
-            material.ambient = glm::vec3(
-                source.ambient[0], source.ambient[1], source.ambient[2]);
-            material.diffuse = glm::vec3(
-                source.diffuse[0], source.diffuse[1], source.diffuse[2]);
-            material.specular = glm::vec3(
-                source.specular[0], source.specular[1], source.specular[2]);
-            material.shininess = source.shininess;
-            material.opacity = source.dissolve;
-        }
-        return material;
-    };
+    glm::vec3 aabbMin(std::numeric_limits<float>::max());
+    glm::vec3 aabbMax(std::numeric_limits<float>::lowest());
+    bool sawVertex = false;
 
     for (const auto& shape : shapes) {
-        if (!objectName.empty() && shape.name != objectName) continue;
+        if (!objectName.empty() && shape.name != objectName) {
+            continue;
+        }
 
         std::size_t indexOffset = 0;
-        for (std::size_t face = 0;
-             face < shape.mesh.num_face_vertices.size(); ++face) {
-            const int materialId =
-                face < shape.mesh.material_ids.size()
-                    ? shape.mesh.material_ids[face] : -1;
+        for (std::size_t f = 0; f < shape.mesh.num_face_vertices.size(); ++f) {
+            const int fv = shape.mesh.num_face_vertices[f];
+            const int matId = (f < shape.mesh.material_ids.size())
+                ? shape.mesh.material_ids[f]
+                : -1;
 
-            const bool newBatch =
-                materialBatches.empty() ||
-                materialBatches.back().materialId != materialId;
-            if (newBatch) {
-                ModelMaterialBatch batch = materialFor(materialId);
-                batch.firstIndex = static_cast<unsigned int>(indices.size());
-                materialBatches.push_back(batch);
-                materialBatches.back().materialId = materialId;
+            float r = 0.7f, g = 0.7f, b = 0.7f;
+            if (matId >= 0 && static_cast<std::size_t>(matId) < materials.size()) {
+                r = materials[matId].diffuse[0];
+                g = materials[matId].diffuse[1];
+                b = materials[matId].diffuse[2];
             }
 
-            const unsigned int faceVertexCount =
-                shape.mesh.num_face_vertices[face];
-            for (unsigned int corner = 0; corner < faceVertexCount; ++corner) {
-                if (indexOffset + corner >= shape.mesh.indices.size()) break;
-                const auto& index = shape.mesh.indices[indexOffset + corner];
+            for (int v = 0; v < fv; ++v) {
+                const tinyobj::index_t index = shape.mesh.indices[indexOffset + v];
                 if (index.vertex_index < 0) continue;
 
                 const std::size_t vertexOffset =
                     static_cast<std::size_t>(index.vertex_index) * 3;
                 if (vertexOffset + 2 >= attrib.vertices.size()) continue;
 
-                vertices.push_back(attrib.vertices[vertexOffset + 0]);
-                vertices.push_back(attrib.vertices[vertexOffset + 1]);
-                vertices.push_back(attrib.vertices[vertexOffset + 2]);
+                // 0..2: Position
+                const float px = attrib.vertices[vertexOffset + 0];
+                const float py = attrib.vertices[vertexOffset + 1];
+                const float pz = attrib.vertices[vertexOffset + 2];
+                vertices.push_back(px);
+                vertices.push_back(py);
+                vertices.push_back(pz);
+                aabbMin = glm::min(aabbMin, glm::vec3(px, py, pz));
+                aabbMax = glm::max(aabbMax, glm::vec3(px, py, pz));
+                sawVertex = true;
 
+                // 3..5: Normal
                 if (index.normal_index >= 0) {
                     const std::size_t normalOffset =
                         static_cast<std::size_t>(index.normal_index) * 3;
@@ -99,6 +87,7 @@ bool Model::load(const std::string& path, const std::string& objectName) {
                     vertices.insert(vertices.end(), {0.0f, 1.0f, 0.0f});
                 }
 
+                // 6..7: UV
                 if (index.texcoord_index >= 0) {
                     const std::size_t uvOffset =
                         static_cast<std::size_t>(index.texcoord_index) * 2;
@@ -112,10 +101,12 @@ bool Model::load(const std::string& path, const std::string& objectName) {
                     vertices.insert(vertices.end(), {0.0f, 0.0f});
                 }
 
+                // 8..10: Material Diffuse Color (Kd from .mtl)
+                vertices.insert(vertices.end(), {r, g, b});
+
                 indices.push_back(static_cast<unsigned int>(indices.size()));
-                ++materialBatches.back().indexCount;
             }
-            indexOffset += faceVertexCount;
+            indexOffset += static_cast<std::size_t>(fv);
         }
     }
 
@@ -124,6 +115,18 @@ bool Model::load(const std::string& path, const std::string& objectName) {
                   << (objectName.empty() ? path : objectName) << '\n';
         return false;
     }
+
+    if (sawVertex) {
+        localAabbMin = aabbMin;
+        localAabbMax = aabbMax;
+        hasLocalAabb = true;
+    } else {
+        hasLocalAabb = false;
+    }
+
+    if (ebo) glDeleteBuffers(1, &ebo);
+    if (vbo) glDeleteBuffers(1, &vbo);
+    if (vao) glDeleteVertexArrays(1, &vao);
 
     indexCount = static_cast<int>(indices.size());
 
@@ -134,16 +137,21 @@ bool Model::load(const std::string& path, const std::string& objectName) {
     glBindVertexArray(vao);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(
-        GL_ARRAY_BUFFER, vertices.size() * sizeof(float),
-        vertices.data(), GL_STATIC_DRAW
-    );
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
-    glBufferData(
-        GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(unsigned int),
-        indices.data(), GL_STATIC_DRAW
+        GL_ARRAY_BUFFER,
+        vertices.size() * sizeof(float),
+        vertices.data(),
+        GL_STATIC_DRAW
     );
 
-    const GLsizei stride = 8 * static_cast<GLsizei>(sizeof(float));
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    glBufferData(
+        GL_ELEMENT_ARRAY_BUFFER,
+        indices.size() * sizeof(unsigned int),
+        indices.data(),
+        GL_STATIC_DRAW
+    );
+
+    const GLsizei stride = 11 * static_cast<GLsizei>(sizeof(float));
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, nullptr);
     glEnableVertexAttribArray(1);
@@ -156,9 +164,51 @@ bool Model::load(const std::string& path, const std::string& objectName) {
         2, 2, GL_FLOAT, GL_FALSE, stride,
         reinterpret_cast<void*>(6 * sizeof(float))
     );
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(
+        3, 3, GL_FLOAT, GL_FALSE, stride,
+        reinterpret_cast<void*>(8 * sizeof(float))
+    );
 
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return true;
+}
+
+bool Model::computeLocalAabb(const std::string& path,
+                             glm::vec3& outMin,
+                             glm::vec3& outMax,
+                             const std::string& objectName) {
+    tinyobj::attrib_t attrib;
+    std::vector<tinyobj::shape_t> shapes;
+    std::vector<tinyobj::material_t> materials;
+    std::string warn, err;
+    const std::string mtlDir = std::filesystem::path(path).parent_path().string();
+    if (!tinyobj::LoadObj(&attrib, &shapes, &materials, &warn, &err, path.c_str(),
+                          mtlDir.empty() ? nullptr : mtlDir.c_str())) {
+        return false;
+    }
+
+    glm::vec3 aabbMin(std::numeric_limits<float>::max());
+    glm::vec3 aabbMax(std::numeric_limits<float>::lowest());
+    bool sawVertex = false;
+    for (const auto& shape : shapes) {
+        if (!objectName.empty() && shape.name != objectName) continue;
+        for (const tinyobj::index_t& index : shape.mesh.indices) {
+            if (index.vertex_index < 0) continue;
+            const std::size_t vertexOffset = static_cast<std::size_t>(index.vertex_index) * 3;
+            if (vertexOffset + 2 >= attrib.vertices.size()) continue;
+            const glm::vec3 p(attrib.vertices[vertexOffset + 0],
+                              attrib.vertices[vertexOffset + 1],
+                              attrib.vertices[vertexOffset + 2]);
+            aabbMin = glm::min(aabbMin, p);
+            aabbMax = glm::max(aabbMax, p);
+            sawVertex = true;
+        }
+    }
+    if (!sawVertex) return false;
+    outMin = aabbMin;
+    outMax = aabbMax;
     return true;
 }
 

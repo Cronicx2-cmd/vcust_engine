@@ -365,6 +365,50 @@ Scene SceneManager::load(const std::string& id) {
             }
             continue;
         }
+        if (key == "prop_box") {
+            // prop_box <name> <r> <g> <b> <solid:0|1> <min xyz> <max xyz>
+            SceneProp prop;
+            int solid = 1;
+            if (!(ss >> prop.name >> prop.color.r >> prop.color.g >> prop.color.b >> solid))
+                fail("prop_box wymaga nazwy, RGB, solid oraz dwóch punktów 3D");
+            prop.color.a = 1.0f;
+            prop.solid = solid != 0;
+            const glm::vec3 a = vec3();
+            const glm::vec3 b = vec3();
+            std::string extra;
+            if (ss >> extra) fail("nadmiarowe dane po prop_box");
+            prop.bounds = {glm::min(a, b), glm::max(a, b)};
+            if (glm::any(glm::lessThanEqual(prop.bounds.max - prop.bounds.min, glm::vec3(0.0f))))
+                fail("prop_box musi mieć niezerowy rozmiar");
+            s.props.push_back(std::move(prop));
+            continue;
+        }
+        if (key == "prop_model") {
+            // prop_model <name> <model_path> <x y z> [yaw_deg] [scale] [mass] [interactable 0|1]
+            SceneModelProp prop;
+            if (!(ss >> prop.name >> prop.modelPath))
+                fail("prop_model wymaga nazwy oraz ścieżki modelu");
+            prop.position = vec3();
+            prop.yawDegrees = 0.f;
+            prop.scale = 0.5f;
+            prop.mass = 25.f;
+            prop.interactable = true;
+            int interactable = 1;
+            if (ss >> prop.yawDegrees) {
+                if (ss >> prop.scale) {
+                    if (ss >> prop.mass) {
+                        if (ss >> interactable) prop.interactable = interactable != 0;
+                    }
+                }
+            }
+            std::string extra;
+            if (ss >> extra) fail("nadmiarowe dane po prop_model");
+            if (prop.modelPath.empty()) fail("prop_model wymaga niepustej ścieżki modelu");
+            if (prop.scale <= 0.f) fail("prop_model scale musi być > 0");
+            if (prop.mass <= 0.f) fail("prop_model mass musi być > 0");
+            s.modelProps.push_back(std::move(prop));
+            continue;
+        }
 
         if      (key == "coords")       { std::string c; ss >> c; blender = (c == "blender"); }
         else if (key == "background")   { std::string p; ss >> p; s.background = file.parent_path() / p; }

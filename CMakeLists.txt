@@ -1,6 +1,6 @@
 # CMakeLists.txt
 cmake_minimum_required(VERSION 3.20)
-project(VcustEngine LANGUAGES C CXX) # Dodane C dla glad.c
+project(VcustEngine LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,29 +11,39 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
-# Binarka ląduje w <build>/bin
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-# Zależności
 find_package(glfw3 3.3 REQUIRED)
 find_package(glm REQUIRED)
 find_package(OpenGL REQUIRED)
 
+# The repository vendors ReactPhysics3D 0.10.2 as sources plus public headers.
+# Build it once and keep the engine-facing adapter separate from game code.
+file(GLOB_RECURSE REACTPHYSICS3D_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/reactphysics3d/*.cpp")
+add_library(reactphysics3d STATIC ${REACTPHYSICS3D_SOURCES})
+target_include_directories(reactphysics3d PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/reactphysics3d/include")
+target_compile_features(reactphysics3d PUBLIC cxx_std_20)
+
 add_executable(game 
     src/main.cpp 
+    src/player/PlayerController.cpp
     src/OpenGLEngine.cpp 
     src/SceneManager.cpp
     src/Model.cpp
     src/GameLogic.cpp
-    src/Enemy.cpp          # <--- DODAJ TĘ LINIJKĘ
+    src/Enemy.cpp
+    src/PhysicsScene.cpp
+    src/PropInteraction.cpp
+    src/DeveloperConsole.cpp
     src/external/glad/src/glad.c
 )
 
 target_include_directories(game PRIVATE src src/external/glad/include)
-target_link_libraries(game PRIVATE glfw glm::glm OpenGL::GL)
+target_link_libraries(game PRIVATE glfw glm::glm OpenGL::GL reactphysics3d)
 target_link_libraries(game PRIVATE ole32 winmm)
 
-# glad.c jest C, wymaga jawnego ustawienia języka
 set_source_files_properties(src/external/glad/src/glad.c PROPERTIES LANGUAGE C)
 
 target_compile_definitions(game PRIVATE
@@ -41,7 +51,6 @@ target_compile_definitions(game PRIVATE
     GLM_FORCE_DEPTH_ZERO_TO_ONE
     USE_OPENGL) # Zostawiamy dla kompatybilności z Camera.hpp
 
-# Kopiowanie zasobów (DLLki + content)
 if(WIN32)
     set(MINGW_DLLS
         "C:/msys64/mingw64/bin/glfw3.dll"
